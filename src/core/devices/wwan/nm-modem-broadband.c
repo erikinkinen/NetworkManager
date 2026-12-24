@@ -649,10 +649,15 @@ try_create_connect_properties(NMModemBroadband *self)
             if (s_gsm)
                 network_id = nm_setting_gsm_get_network_id(s_gsm);
             if (!network_id) {
-                if (mm_modem_get_state(self->_priv.modem_iface) != MM_MODEM_STATE_REGISTERED)
+                MMModemState state = mm_modem_get_state(priv->modem_iface);
+
+                /* Another bearer (e.g. IMS) can keep a registered modem
+                 * in CONNECTED while we look up the Internet APN. */
+                if (state != MM_MODEM_STATE_REGISTERED && state != MM_MODEM_STATE_CONNECTED)
                     return FALSE;
                 modem_3gpp = mm_object_get_modem_3gpp(priv->modem_object);
-                network_id = mm_modem_3gpp_get_operator_code(modem_3gpp);
+                if (modem_3gpp)
+                    network_id = mm_modem_3gpp_get_operator_code(modem_3gpp);
             }
             if (!network_id) {
                 _LOGW("failed to connect '%s': unable to determine the network id",
