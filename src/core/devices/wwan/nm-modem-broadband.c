@@ -80,6 +80,8 @@ typedef struct {
 
     /* Connection setup */
     ConnectContext *ctx;
+    gboolean        simple_busy;
+    char           *bearer_owner;
 
     MMBearer         *bearer;
     MMBearerIpConfig *ipv4_config;
@@ -361,30 +363,127 @@ connect_context_clear(NMModemBroadband *self)
 
 static void connect_context_step(NMModemBroadband *self);
 
+typedef struct {
+    NMModemBroadband          *self;
+    _NMModemDisconnectCallback callback;
+    gpointer                   callback_user_data;
+    GCancellable              *cancellable;
+    gboolean                   warn;
+} DisconnectContext;
+
+typedef struct {
+    GWeakRef      self;
+    GCancellable *activation;
+    char         *owner;
+} SimpleConnect;
+
+static void simple_disconnect_ready(GObject *source_object, GAsyncResult *res, gpointer user_data);
+
 static void
-connect_ready(MMModemSimple *simple_iface, GAsyncResult *res, NMModemBroadband *self)
+clear_bearer(NMModemBroadband *self)
 {
-    ConnectContext           *ctx;
-    GError                   *error      = NULL;
-    NMModemIPMethod           ip4_method = NM_MODEM_IP_METHOD_UNKNOWN;
-    NMModemIPMethod           ip6_method = NM_MODEM_IP_METHOD_UNKNOWN;
-    gs_unref_object MMBearer *bearer     = NULL;
+    g_clear_object(&self->_priv.bearer);
+    g_clear_pointer(&self->_priv.bearer_owner, g_free);
+}
+
+static gboolean
+bearer_owned(MMModemSimple *simple, const char *owner, MMBearer *bearer)
+{
+    gs_free char *current = NULL;
+    gs_free char *actual  = NULL;
+    const char   *path;
+
+    if (!simple || !owner || !bearer || !mm_bearer_get_connected(bearer))
+        return FALSE;
+    path = mm_bearer_get_path(bearer);
+    if (!path || !g_str_has_prefix(path, MM_DBUS_BEARER_PREFIX "/") || !g_variant_is_object_path(path))
+        return FALSE;
+    current = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(simple));
+    actual  = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(bearer));
+    return g_strcmp0(current, owner) == 0 && g_strcmp0(actual, owner) == 0;
+}
+
+/* Address the unique owner directly so a replacement daemon can never receive
+ * a stale bearer path. Simple.Disconnect("/") would release every bearer. */
+static void
+disconnect_bearer(MMModemSimple     *simple,
+                  const char        *owner,
+                  MMBearer          *bearer,
+                  DisconnectContext *ctx)
+{
+    if (ctx)
+        ctx->self->_priv.simple_busy = TRUE;
+    g_dbus_connection_call(g_dbus_proxy_get_connection(G_DBUS_PROXY(simple)),
+                           owner,
+                           mm_modem_simple_get_path(simple),
+                           MM_DBUS_INTERFACE_MODEM_SIMPLE,
+                           "Disconnect",
+                           g_variant_new("(o)", mm_bearer_get_path(bearer)),
+                           G_VARIANT_TYPE_UNIT,
+                           G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                           g_dbus_proxy_get_default_timeout(G_DBUS_PROXY(simple)),
+                           NULL, /* Do not race a subsequent activation against disconnection. */
+                           ctx ? simple_disconnect_ready : NULL,
+                           ctx);
+}
+
+static void
+simple_complete(NMModemBroadband *self)
+{
+    self->_priv.simple_busy = FALSE;
+    if (self->_priv.ctx && self->_priv.ctx->step == CONNECT_STEP_FIRST)
+        connect_context_step(self);
+}
+
+static void
+connect_ready(MMModemSimple *simple_iface, GAsyncResult *res, SimpleConnect *request)
+{
+    gs_unref_object NMModemBroadband *self       = g_weak_ref_get(&request->self);
+    gs_free char                     *owner      = request->owner;
+    gs_unref_object MMBearer         *bearer     = NULL;
+    GError                           *error      = NULL;
+    NMModemIPMethod                   ip4_method = NM_MODEM_IP_METHOD_UNKNOWN;
+    NMModemIPMethod                   ip6_method = NM_MODEM_IP_METHOD_UNKNOWN;
+    ConnectContext                   *ctx        = self ? self->_priv.ctx : NULL;
+    gboolean                          cancelled;
+    gboolean                          owned;
+
+    cancelled = !ctx || ctx->cancellable != request->activation
+                || g_cancellable_is_cancelled(request->activation);
+    g_weak_ref_clear(&request->self);
+    g_object_unref(request->activation);
+    g_free(request);
 
     bearer = mm_modem_simple_connect_finish(simple_iface, res, &error);
+    owned  = bearer_owned(simple_iface, owner, bearer);
+    if (owned && self) {
+        self->_priv.bearer       = g_object_ref(bearer);
+        self->_priv.bearer_owner = g_strdup(owner);
+    }
+    if (cancelled) {
+        g_clear_error(&error);
+        if (owned) {
+            DisconnectContext *release = NULL;
 
-    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-        g_error_free(error);
+            if (self) {
+                release       = g_slice_new0(DisconnectContext);
+                release->self = g_object_ref(self);
+                release->warn = TRUE;
+            }
+            disconnect_bearer(simple_iface, owner, bearer, release);
+        } else if (self)
+            simple_complete(self);
         return;
     }
 
-    ctx = self->_priv.ctx;
-
-    if (!ctx)
+    self->_priv.simple_busy = FALSE;
+    if (bearer && !owned) {
+        connect_context_clear(self);
+        nm_modem_emit_prepare_result(NM_MODEM(self), FALSE, NM_DEVICE_STATE_REASON_MODEM_INIT_FAILED);
         return;
+    }
 
-    self->_priv.bearer = g_steal_pointer(&bearer);
-
-    if (!self->_priv.bearer) {
+    if (!bearer) {
         if (g_error_matches(error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_PIN)
             || (g_error_matches(error, MM_CORE_ERROR, MM_CORE_ERROR_UNAUTHORIZED)
                 && mm_modem_get_unlock_required(self->_priv.modem_iface)
@@ -445,6 +544,33 @@ connect_ready(MMModemSimple *simple_iface, GAsyncResult *res, NMModemBroadband *
 
     ctx->step++;
     connect_context_step(self);
+}
+
+static void
+start_simple_connect(NMModemBroadband *self)
+{
+    MMModemSimple *simple = self->_priv.simple_iface;
+    SimpleConnect *request;
+    char          *owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(simple));
+
+    if (!owner) {
+        connect_context_clear(self);
+        nm_modem_emit_prepare_result(NM_MODEM(self), FALSE, NM_DEVICE_STATE_REASON_MODEM_INIT_FAILED);
+        return;
+    }
+
+    request             = g_new(SimpleConnect, 1);
+    request->activation = g_object_ref(self->_priv.ctx->cancellable);
+    request->owner      = owner;
+    g_weak_ref_init(&request->self, self);
+    self->_priv.simple_busy = TRUE;
+    /* Cancelling the D-Bus wait would lose a late reply without cancelling
+     * the modem operation. Keep the token to identify superseded activations. */
+    mm_modem_simple_connect(simple,
+                            self->_priv.ctx->connect_properties,
+                            NULL,
+                            (GAsyncReadyCallback) connect_ready,
+                            request);
 }
 
 static void
@@ -600,8 +726,21 @@ connect_context_step(NMModemBroadband *self)
 {
     ConnectContext *ctx = self->_priv.ctx;
 
+    /* A new activation must not reuse a bearer still awaiting cleanup. */
+    if (self->_priv.simple_busy)
+        return;
+
     switch (ctx->step) {
     case CONNECT_STEP_FIRST:
+        if (self->_priv.bearer) {
+            if (bearer_owned(self->_priv.simple_iface, self->_priv.bearer_owner, self->_priv.bearer)) {
+                /* A failed teardown still owns this bearer. */
+                connect_context_clear(self);
+                nm_modem_emit_prepare_result(NM_MODEM(self), FALSE, NM_DEVICE_STATE_REASON_MODEM_INIT_FAILED);
+                return;
+            }
+            clear_bearer(self);
+        }
         ctx->step++;
         /* fall-through */
 
@@ -763,11 +902,7 @@ connect_context_step(NMModemBroadband *self)
                   nm_modem_ip_type_to_string(current),
                   ctx->ip_type_tries + 1);
 
-            mm_modem_simple_connect(self->_priv.simple_iface,
-                                    ctx->connect_properties,
-                                    ctx->cancellable,
-                                    (GAsyncReadyCallback) connect_ready,
-                                    self);
+            start_simple_connect(self);
             break;
         }
 
@@ -1302,14 +1437,6 @@ out:
 /*****************************************************************************/
 /* Disconnect */
 
-typedef struct {
-    NMModemBroadband          *self;
-    _NMModemDisconnectCallback callback;
-    gpointer                   callback_user_data;
-    GCancellable              *cancellable;
-    gboolean                   warn;
-} DisconnectContext;
-
 static void
 disconnect_context_complete(DisconnectContext *ctx, GError *error)
 {
@@ -1333,19 +1460,23 @@ disconnect_context_complete_on_idle(gpointer user_data, GCancellable *cancellabl
 static void
 simple_disconnect_ready(GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
-    MMModemSimple        *modem_iface = MM_MODEM_SIMPLE(source_object);
-    DisconnectContext    *ctx         = user_data;
-    gs_free_error GError *error       = NULL;
+    DisconnectContext                *ctx   = user_data;
+    gs_unref_object NMModemBroadband *self  = g_object_ref(ctx->self);
+    gs_free_error GError             *error = NULL;
+    g_autoptr(GVariant)               reply = NULL;
 
-    if (!mm_modem_simple_disconnect_finish(modem_iface, res, &error)) {
+    reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (reply) {
+        clear_bearer(self);
+        g_cancellable_set_error_if_cancelled(ctx->cancellable, &error);
+    } else {
         if (ctx->warn && !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN)) {
-            NMModemBroadband *self = ctx->self;
-
             _LOGW("failed to disconnect modem: %s", error->message);
         }
     }
 
     disconnect_context_complete(ctx, error);
+    simple_complete(self);
 }
 
 static void
@@ -1370,18 +1501,17 @@ disconnect(NMModem                   *modem,
     /* Don't bother warning on FAILED since the modem is already gone */
     ctx->warn = warn;
 
-    /* Already cancelled or no simple-iface? We are done. */
-    if (!ctx->self->_priv.simple_iface || g_cancellable_is_cancelled(cancellable)) {
+    if (self->_priv.simple_busy || g_cancellable_is_cancelled(cancellable)) {
         nm_utils_invoke_on_idle(cancellable, disconnect_context_complete_on_idle, ctx);
         return;
     }
 
-    _LOGD("notifying ModemManager about the modem disconnection");
-    mm_modem_simple_disconnect(self->_priv.simple_iface,
-                               NULL, /* bearer path; if NULL given ALL get disconnected */
-                               cancellable,
-                               simple_disconnect_ready,
-                               ctx);
+    if (!bearer_owned(self->_priv.simple_iface, self->_priv.bearer_owner, self->_priv.bearer)) {
+        clear_bearer(self);
+        nm_utils_invoke_on_idle(cancellable, disconnect_context_complete_on_idle, ctx);
+        return;
+    }
+    disconnect_bearer(self->_priv.simple_iface, self->_priv.bearer_owner, self->_priv.bearer, ctx);
 }
 
 /*****************************************************************************/
@@ -1391,12 +1521,12 @@ deactivate_cleanup(NMModem *modem, NMDevice *device, gboolean stop_ppp_manager)
 {
     NMModemBroadband *self = NM_MODEM_BROADBAND(modem);
 
-    /* TODO: cancel SimpleConnect() if any */
+    connect_context_clear(self);
 
     /* Cleanup IPv4 addresses and routes */
     g_clear_object(&self->_priv.ipv4_config);
     g_clear_object(&self->_priv.ipv6_config);
-    g_clear_object(&self->_priv.bearer);
+    /* Keep the returned bearer and owner until disconnect() completes. */
 
     self->_priv.pin_tries = 0;
 
@@ -1665,7 +1795,7 @@ dispose(GObject *object)
     connect_context_clear(self);
     g_clear_object(&priv->ipv4_config);
     g_clear_object(&priv->ipv6_config);
-    g_clear_object(&priv->bearer);
+    clear_bearer(self);
 
     if (priv->modem_iface) {
         g_signal_handlers_disconnect_by_data(priv->modem_iface, self);
