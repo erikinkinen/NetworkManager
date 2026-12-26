@@ -5347,6 +5347,13 @@ nm_device_is_software(NMDevice *self)
     return NM_FLAGS_HAS(NM_DEVICE_GET_PRIVATE(self)->capabilities, NM_DEVICE_CAP_IS_SOFTWARE);
 }
 
+gboolean
+nm_device_retains_on_suspend(NMDevice *self)
+{
+    return nm_device_has_capability(self, NM_DEVICE_CAP_RETAIN_ON_SUSPEND)
+           && nm_device_get_enabled(self);
+}
+
 /**
  * nm_device_is_real:
  * @self: the #NMDevice

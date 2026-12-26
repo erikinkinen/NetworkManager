@@ -7368,6 +7368,13 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
                 if (suspending)
                     continue;
             }
+            /* Keep registered modems and their bearer addresses in place.
+             * Networking off and shutdown still take the normal path. */
+            if (suspending && priv->net_enabled && nm_device_retains_on_suspend(device)) {
+                nm_device_notify_sleeping(device);
+                _LOGD(LOGD_SUSPEND, "sleep: retaining device %s", nm_device_get_iface(device));
+                continue;
+            }
             /* Wake-on-LAN devices will be taken down post-suspend rather than pre- */
             if (suspending && device_is_wake_on_lan(priv->platform, device)) {
                 _LOGD(LOGD_SUSPEND,
@@ -7393,7 +7400,8 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
                 /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
                  * but for now it's the only way to make sure we re-check their connectivity.
                  */
-                if (device_is_wake_on_lan(priv->platform, device))
+                if (!nm_device_retains_on_suspend(device)
+                    && device_is_wake_on_lan(priv->platform, device))
                     nm_device_set_unmanaged_by_flags(device,
                                                      NM_UNMANAGED_MANAGER_DISABLED,
                                                      NM_UNMAN_FLAG_OP_SET_UNMANAGED,
@@ -7447,8 +7455,14 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
                       rstate->hw_enabled,
                       rstate->sw_enabled,
                       rstate->user_enabled);
-                if (nm_device_get_rfkill_type(device) == rtype)
-                    nm_device_set_enabled(device, enabled);
+                if (nm_device_get_rfkill_type(device) != rtype)
+                    continue;
+                /* An unchanged radio switch must not undo a per-subscription
+                 * low-power request on a modem retained across sleep. Apply
+                 * rfkill changes in either direction as usual. */
+                if (waking_from_suspend && enabled && nm_device_retains_on_suspend(device))
+                    continue;
+                nm_device_set_enabled(device, enabled);
             }
 
             /* The reason determines whether the device will be managed_type=managed

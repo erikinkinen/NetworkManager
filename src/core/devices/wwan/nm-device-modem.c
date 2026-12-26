@@ -367,10 +367,33 @@ device_state_changed(NMDevice           *device,
     nm_modem_device_state_changed(priv->modem, new_state, old_state);
 }
 
+static gboolean
+retain_on_suspend(NMDevice *device)
+{
+    NMDeviceModemPrivate *priv  = NM_DEVICE_MODEM_GET_PRIVATE(device);
+    gs_free char         *path  = NULL;
+    gs_free char         *value = NULL;
+    const char           *uid;
+    gsize                 len;
+
+    /* The modem can have an IMS bearer even without an active NM connection.
+     * Only trust a fixed, explicit opt-in on the physical device. ModemManager UIDs
+     * needn't be sysfs paths, e.g. for user-supplied device groupings. */
+    if (!priv->modem)
+        return FALSE;
+    uid = nm_modem_get_device_uid(priv->modem);
+    if (!uid || !g_str_has_prefix(uid, "/sys/devices/") || strstr(uid, "/../"))
+        return FALSE;
+    path = g_build_filename(uid, "suspend_retention", NULL);
+    return g_file_get_contents(path, &value, &len, NULL)
+           && (len == 1 || (len == 2 && value[1] == '\n')) && value[0] == '1';
+}
+
 static NMDeviceCapabilities
 get_generic_capabilities(NMDevice *device)
 {
-    return NM_DEVICE_CAP_IS_NON_KERNEL;
+    return NM_DEVICE_CAP_IS_NON_KERNEL
+           | (retain_on_suspend(device) ? NM_DEVICE_CAP_RETAIN_ON_SUSPEND : 0);
 }
 
 static const char *

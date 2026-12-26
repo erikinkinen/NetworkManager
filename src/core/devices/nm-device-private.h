@@ -26,8 +26,9 @@ enum NMActStageReturn {
 
 #define NM_DEVICE_CAP_NONSTANDARD_CARRIER 0x80000000
 #define NM_DEVICE_CAP_IS_NON_KERNEL       0x40000000
+#define NM_DEVICE_CAP_RETAIN_ON_SUSPEND   0x20000000
 
-#define NM_DEVICE_CAP_INTERNAL_MASK 0xc0000000
+#define NM_DEVICE_CAP_INTERNAL_MASK 0xe0000000
 
 gboolean nm_device_set_ip_ifindex(NMDevice *self, int ifindex);
 
