@@ -605,6 +605,7 @@ typedef struct _NMDevicePrivate {
 
     NMDeviceManagedType managed_type_before_sleep;
 
+    bool retained_on_suspend : 1;
     bool carrier : 1;
     bool ignore_carrier : 1;
 
@@ -3769,11 +3770,18 @@ nm_device_managed_type_set(NMDevice *self, NMDeviceManagedType managed_type)
 }
 
 void
-nm_device_notify_sleeping(NMDevice *self)
+nm_device_notify_sleeping(NMDevice *self, gboolean retained)
 {
     NMDevicePrivate *priv = NM_DEVICE_GET_PRIVATE(self);
 
     priv->managed_type_before_sleep = priv->managed_type;
+    priv->retained_on_suspend       = retained;
+}
+
+gboolean
+nm_device_was_retained_on_suspend(NMDevice *self)
+{
+    return NM_DEVICE_GET_PRIVATE(self)->retained_on_suspend;
 }
 
 NMDeviceManagedType
@@ -5350,6 +5358,11 @@ nm_device_is_software(NMDevice *self)
 gboolean
 nm_device_retains_on_suspend(NMDevice *self)
 {
+    NMDeviceClass *klass = NM_DEVICE_GET_CLASS(self);
+
+    if (klass->retains_on_suspend)
+        return nm_device_get_enabled(self) && klass->retains_on_suspend(self);
+
     return nm_device_has_capability(self, NM_DEVICE_CAP_RETAIN_ON_SUSPEND)
            && nm_device_get_enabled(self);
 }

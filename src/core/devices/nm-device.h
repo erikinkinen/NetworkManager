@@ -297,6 +297,9 @@ typedef struct _NMDeviceClass {
 
     void (*set_enabled)(NMDevice *self, gboolean enabled);
 
+    /* Check connection-dependent retention at suspend and again on wake. */
+    gboolean (*retains_on_suspend)(NMDevice *self);
+
     /* let the subclass return additional NMPlatformRoutingRule (in form of NMPObject
      * pointers) that shall be added to the rules provided by this device.
      * The returned GPtrArray will be g_ptr_array_unref()'ed. The subclass may or
@@ -749,7 +752,9 @@ gboolean nm_device_managed_type_is_external_or_assume(NMDevice *self);
 
 void nm_device_managed_type_set(NMDevice *device, NMDeviceManagedType managed_type);
 
-void nm_device_notify_sleeping(NMDevice *self);
+void nm_device_notify_sleeping(NMDevice *self, gboolean retained);
+
+gboolean nm_device_was_retained_on_suspend(NMDevice *self);
 
 NMDeviceManagedType nm_device_get_managed_type_before_sleep(NMDevice *self);
 

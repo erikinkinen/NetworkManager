@@ -7321,7 +7321,7 @@ _handle_device_takedown(NMManager *self,
     NMDeviceStateReason reason =
         is_sleep ? NM_DEVICE_STATE_REASON_SLEEPING : NM_DEVICE_STATE_REASON_NETWORKING_OFF;
 
-    nm_device_notify_sleeping(device);
+    nm_device_notify_sleeping(device, FALSE);
 
     if (nm_device_is_activating(device)
         || nm_device_get_state(device) == NM_DEVICE_STATE_ACTIVATED) {
@@ -7368,15 +7368,16 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
                 if (suspending)
                     continue;
             }
-            /* Keep registered modems and their bearer addresses in place.
+            /* Keep eligible links and their addresses in place.
              * Networking off and shutdown still take the normal path. */
             if (suspending && priv->net_enabled && nm_device_retains_on_suspend(device)) {
-                nm_device_notify_sleeping(device);
+                nm_device_notify_sleeping(device, TRUE);
                 _LOGD(LOGD_SUSPEND, "sleep: retaining device %s", nm_device_get_iface(device));
                 continue;
             }
             /* Wake-on-LAN devices will be taken down post-suspend rather than pre- */
             if (suspending && device_is_wake_on_lan(priv->platform, device)) {
+                nm_device_notify_sleeping(device, FALSE);
                 _LOGD(LOGD_SUSPEND,
                       "sleep: device %s has wake-on-lan, skipping",
                       nm_device_get_ip_iface(device));
@@ -7397,11 +7398,11 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
                 if (nm_device_is_software(device))
                     continue;
 
-                /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
-                 * but for now it's the only way to make sure we re-check their connectivity.
-                 */
-                if (!nm_device_retains_on_suspend(device)
-                    && device_is_wake_on_lan(priv->platform, device))
+                /* Fall back to the usual reactivation if a retained station
+                 * vanished, even if the driver also lost its wake triggers. */
+                if (nm_device_was_retained_on_suspend(device)
+                        ? !nm_device_retains_on_suspend(device)
+                        : device_is_wake_on_lan(priv->platform, device))
                     nm_device_set_unmanaged_by_flags(device,
                                                      NM_UNMANAGED_MANAGER_DISABLED,
                                                      NM_UNMAN_FLAG_OP_SET_UNMANAGED,
