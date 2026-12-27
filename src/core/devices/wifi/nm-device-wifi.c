@@ -33,6 +33,7 @@
 #include "nm-setting-8021x.h"
 #include "nm-setting-ip4-config.h"
 #include "nm-setting-ip6-config.h"
+#include "libnm-platform/nm-linux-platform.h"
 #include "libnm-platform/nm-platform.h"
 #include "nm-auth-utils.h"
 #include "settings/nm-settings-connection.h"
@@ -130,6 +131,7 @@ typedef struct {
     guint8 scan_periodic_interval_sec;
 
     bool enabled : 1; /* rfkilled or not */
+    bool wowlan_any_applied : 1;
     bool scan_is_scanning : 1;
     bool scan_periodic_allowed : 1;
     bool scan_explicit_allowed : 1;
@@ -906,14 +908,20 @@ wake_on_wlan_restore(NMDeviceWifi *self)
     NMDeviceWifiPrivate         *priv = NM_DEVICE_WIFI_GET_PRIVATE(self);
     _NMSettingWirelessWakeOnWLan w;
 
-    w = priv->wowlan_restore;
+    priv->wowlan_any_applied = FALSE;
+    w                        = priv->wowlan_restore;
     if (w == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE)
         return TRUE;
 
+    /* A failed reapply to IGNORE must leave the baseline available for
+     * another reapply or deactivation. */
+    if (!nm_platform_wifi_set_wake_on_wlan(NM_PLATFORM_GET,
+                                           nm_device_get_ifindex(NM_DEVICE(self)),
+                                           w))
+        return FALSE;
+
     priv->wowlan_restore = _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE;
-    return nm_platform_wifi_set_wake_on_wlan(NM_PLATFORM_GET,
-                                             nm_device_get_ifindex(NM_DEVICE(self)),
-                                             w);
+    return TRUE;
 }
 
 static void
@@ -3304,7 +3312,8 @@ wake_on_wlan_enable(NMDeviceWifi *self)
     _NMSettingWirelessWakeOnWLan wowl2;
     NMSettingWireless           *s_wireless;
 
-    s_wireless = nm_device_get_applied_setting(NM_DEVICE(self), NM_TYPE_SETTING_WIRELESS);
+    priv->wowlan_any_applied = FALSE;
+    s_wireless               = nm_device_get_applied_setting(NM_DEVICE(self), NM_TYPE_SETTING_WIRELESS);
     if (s_wireless) {
         wowl = nm_setting_wireless_get_wake_on_wlan(s_wireless);
         if (wowl != NM_SETTING_WIRELESS_WAKE_ON_WLAN_DEFAULT)
@@ -3337,17 +3346,59 @@ wake_on_wlan_enable(NMDeviceWifi *self)
 
 found:
     wowl2 = _NM_SETTING_WIRELESS_WAKE_ON_WLAN_CAST(wowl);
-    if (wowl2 == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE) {
-        priv->wowlan_restore = wowl2;
-        return TRUE;
+    if (wowl2 == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE)
+        return wake_on_wlan_restore(self);
+
+    /* A reapply must preserve the state before the initial activation. */
+    if (priv->wowlan_restore == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE) {
+        priv->wowlan_restore = nm_platform_wifi_get_wake_on_wlan(
+            NM_PLATFORM_GET,
+            nm_device_get_ifindex(NM_DEVICE(self)));
+        /* Never arm retention if the original trigger state is unknown. */
+        if (wowl2 == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_ANY
+            && priv->wowlan_restore == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE)
+            return FALSE;
     }
 
-    priv->wowlan_restore =
-        nm_platform_wifi_get_wake_on_wlan(NM_PLATFORM_GET, nm_device_get_ifindex(NM_DEVICE(self)));
+    if (!nm_platform_wifi_set_wake_on_wlan(NM_PLATFORM_GET,
+                                           nm_device_get_ifindex(NM_DEVICE(self)),
+                                           wowl2))
+        return FALSE;
 
-    return nm_platform_wifi_set_wake_on_wlan(NM_PLATFORM_GET,
-                                             nm_device_get_ifindex(NM_DEVICE(self)),
-                                             wowl2);
+    priv->wowlan_any_applied = wowl2 == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_ANY;
+    return TRUE;
+}
+
+static gboolean
+retains_on_suspend(NMDevice *device)
+{
+    NMDeviceWifiPrivate *priv = NM_DEVICE_WIFI_GET_PRIVATE(device);
+    NMPlatform          *platform;
+    NMEtherAddr          bssid;
+    const char          *address;
+    int                  ifindex;
+
+    /* Supplicant state can still be cached when the wake notification
+     * arrives. Require a completed station dump with an authorized peer
+     * before keeping the IP configuration. Leave other triggers on the
+     * usual WoWLAN path. */
+    if (!priv->wowlan_any_applied || priv->mode != _NM_802_11_MODE_INFRA
+        || nm_device_get_state(device) != NM_DEVICE_STATE_ACTIVATED
+        || nm_device_managed_type_is_external_or_assume(device) || !priv->current_ap
+        || !priv->sup_iface
+        || nm_supplicant_interface_get_state(priv->sup_iface)
+               != NM_SUPPLICANT_INTERFACE_STATE_COMPLETED)
+        return FALSE;
+
+    address  = nm_wifi_ap_get_address(priv->current_ap);
+    ifindex  = nm_device_get_ifindex(device);
+    platform = nm_device_get_platform(device);
+    return address && ifindex > 0
+           && nm_platform_wifi_get_wake_on_wlan(platform, ifindex)
+                  == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_ANY
+           && nm_linux_platform_wifi_get_authorized_station(platform, ifindex, &bssid)
+           && nm_ether_addr_is_valid(&bssid)
+           && nm_utils_hwaddr_matches(&bssid, sizeof(bssid), address, -1);
 }
 
 static NMActStageReturn
@@ -4137,6 +4188,7 @@ nm_device_wifi_class_init(NMDeviceWifiClass *klass)
     device_class->get_enabled                 = get_enabled;
     device_class->get_guessed_metered         = get_guessed_metered;
     device_class->set_enabled                 = set_enabled;
+    device_class->retains_on_suspend          = retains_on_suspend;
 
     device_class->act_stage1_prepare       = act_stage1_prepare;
     device_class->act_stage2_config        = act_stage2_config;
