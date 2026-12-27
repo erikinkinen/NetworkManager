@@ -45,6 +45,7 @@
 #include "libnm-platform/nmp-ethtool.h"
 #include "libnm-platform/nmp-ethtool-ioctl.h"
 #include "libnm-platform/devlink/nm-devlink.h"
+#include "libnm-platform/wifi/nm-wifi-utils-nl80211.h"
 #include "libnm-platform/wifi/nm-wifi-utils-wext.h"
 #include "libnm-platform/wifi/nm-wifi-utils.h"
 #include "libnm-platform/wpan/nm-wpan-utils.h"
@@ -10597,6 +10598,16 @@ wifi_get_station(NMPlatform  *platform,
     return nm_wifi_utils_get_station(wifi_data, out_bssid, out_quality, out_rate);
 }
 
+gboolean
+nm_linux_platform_wifi_get_authorized_station(NMPlatform  *platform,
+                                              int          ifindex,
+                                              NMEtherAddr *out_bssid)
+{
+    WIFI_GET_WIFI_DATA_NETNS(wifi_data, platform, ifindex, FALSE);
+
+    return nm_wifi_utils_nl80211_get_authorized_station(wifi_data, out_bssid);
+}
+
 static _NM80211Mode
 wifi_get_mode(NMPlatform *platform, int ifindex)
 {
@@ -10640,7 +10651,7 @@ wifi_indicate_addressing_running(NMPlatform *platform, int ifindex, gboolean run
 static _NMSettingWirelessWakeOnWLan
 wifi_get_wake_on_wlan(NMPlatform *platform, int ifindex)
 {
-    WIFI_GET_WIFI_DATA_NETNS(wifi_data, platform, ifindex, FALSE);
+    WIFI_GET_WIFI_DATA_NETNS(wifi_data, platform, ifindex, _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE);
 
     return nm_wifi_utils_get_wake_on_wlan(wifi_data);
 }

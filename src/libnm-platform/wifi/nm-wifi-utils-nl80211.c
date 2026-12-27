@@ -71,11 +71,27 @@ ack_handler(const struct nl_msg *msg, void *arg)
     return NL_STOP;
 }
 
+typedef struct {
+    int      *done;
+    gboolean *dump_complete;
+} Nl80211Finish;
+
 static int
 finish_handler(const struct nl_msg *msg, void *arg)
 {
-    int *done = arg;
-    *done     = 1;
+    Nl80211Finish *finish = arg;
+
+    *finish->done = 1;
+    if (finish->dump_complete) {
+        const struct nlmsghdr *hdr = nlmsg_hdr(msg);
+        int                    status;
+
+        /* NLMSG_DONE carries the final dump status after any valid rows. */
+        if (nlmsg_datalen(hdr) >= (int) sizeof(status)) {
+            memcpy(&status, nlmsg_data(hdr), sizeof(status));
+            *finish->dump_complete = status == 0;
+        }
+    }
     return NL_SKIP;
 }
 
@@ -110,18 +126,20 @@ nl80211_alloc_msg(NMWifiUtilsNl80211 *self, uint8_t cmd, uint16_t flags)
 }
 
 static int
-nl80211_send_and_recv(NMWifiUtilsNl80211 *self,
-                      struct nl_msg      *msg,
-                      int (*valid_handler)(const struct nl_msg *, void *),
-                      void *valid_data)
+nl80211_send_and_recv_full(NMWifiUtilsNl80211 *self,
+                           struct nl_msg      *msg,
+                           int (*valid_handler)(const struct nl_msg *, void *),
+                           void     *valid_data,
+                           gboolean *out_dump_complete)
 {
     int                err;
-    int                done = 0;
-    const struct nl_cb cb   = {
+    int                done   = 0;
+    Nl80211Finish      finish = {&done, out_dump_complete};
+    const struct nl_cb cb     = {
         .err_cb     = error_handler,
         .err_arg    = &done,
         .finish_cb  = finish_handler,
-        .finish_arg = &done,
+        .finish_arg = &finish,
         .ack_cb     = ack_handler,
         .ack_arg    = &done,
         .valid_cb   = valid_handler,
@@ -130,6 +148,7 @@ nl80211_send_and_recv(NMWifiUtilsNl80211 *self,
 
     g_return_val_if_fail(msg != NULL, -ENOMEM);
 
+    NM_SET_OUT(out_dump_complete, FALSE);
     err = nl_send_auto(self->nl_sock, msg);
     if (err < 0)
         return err;
@@ -157,6 +176,15 @@ nl80211_send_and_recv(NMWifiUtilsNl80211 *self,
     if (err >= 0 && done < 0)
         err = done;
     return err;
+}
+
+static int
+nl80211_send_and_recv(NMWifiUtilsNl80211 *self,
+                      struct nl_msg      *msg,
+                      int (*valid_handler)(const struct nl_msg *, void *),
+                      void *valid_data)
+{
+    return nl80211_send_and_recv_full(self, msg, valid_handler, valid_data, NULL);
 }
 
 static void
@@ -282,15 +310,19 @@ nl80211_get_wake_on_wlan_handler(const struct nl_msg *msg, void *arg)
     struct nlattr                *trig[NUM_NL80211_WOWLAN_TRIG];
     struct genlmsghdr            *gnlh = nlmsg_data(nlmsg_hdr(msg));
 
-    nla_parse_arr(attrs, genlmsg_attrdata(gnlh, 0), genlmsg_attrlen(gnlh, 0), NULL);
-
-    if (!attrs[NL80211_ATTR_WOWLAN_TRIGGERS])
+    if (nla_parse_arr(attrs, genlmsg_attrdata(gnlh, 0), genlmsg_attrlen(gnlh, 0), NULL) < 0)
         return NL_SKIP;
 
-    nla_parse_arr(trig,
-                  nla_data(attrs[NL80211_ATTR_WOWLAN_TRIGGERS]),
-                  nla_len(attrs[NL80211_ATTR_WOWLAN_TRIGGERS]),
-                  NULL);
+    if (!attrs[NL80211_ATTR_WOWLAN_TRIGGERS]) {
+        *wowl = _NM_SETTING_WIRELESS_WAKE_ON_WLAN_NONE;
+        return NL_SKIP;
+    }
+
+    if (nla_parse_arr(trig,
+                      nla_data(attrs[NL80211_ATTR_WOWLAN_TRIGGERS]),
+                      nla_len(attrs[NL80211_ATTR_WOWLAN_TRIGGERS]),
+                      NULL) < 0)
+        return NL_SKIP;
 
     *wowl = _NM_SETTING_WIRELESS_WAKE_ON_WLAN_NONE;
     if (trig[NL80211_WOWLAN_TRIG_ANY])
@@ -322,7 +354,8 @@ wifi_nl80211_get_wake_on_wlan(NMWifiUtils *data)
 
     msg = nl80211_alloc_msg(self, NL80211_CMD_GET_WOWLAN, 0);
 
-    nl80211_send_and_recv(self, msg, nl80211_get_wake_on_wlan_handler, &wowl);
+    if (nl80211_send_and_recv(self, msg, nl80211_get_wake_on_wlan_handler, &wowl) < 0)
+        return _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE;
 
     return wowl;
 }
@@ -339,6 +372,10 @@ wifi_nl80211_set_wake_on_wlan(NMWifiUtils *data, _NMSettingWirelessWakeOnWLan wo
         return TRUE;
 
     msg = nl80211_alloc_msg(self, NL80211_CMD_SET_WOWLAN, 0);
+
+    /* To release the wakeup vote, cfg80211 expects no triggers attribute. */
+    if (wowl == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_NONE)
+        return nl80211_send_and_recv(self, msg, NULL, NULL) >= 0;
 
     triggers = nla_nest_start(msg, NL80211_ATTR_WOWLAN_TRIGGERS);
     if (!triggers)
@@ -423,6 +460,8 @@ nl80211_xbm_to_percent(gint32 xbm, guint32 divisor)
 }
 
 struct nl80211_station_info {
+    int      require_authorized_ifindex;
+    gboolean seen;
     gboolean valid;
     guint8   bssid[ETH_ALEN];
     guint32  txrate;
@@ -460,10 +499,25 @@ nl80211_station_dump_handler(const struct nl_msg *msg, void *arg)
     struct nlattr               *tb[NL80211_ATTR_MAX + 1];
     struct genlmsghdr           *gnlh = nlmsg_data(nlmsg_hdr(msg));
 
+    if (info->require_authorized_ifindex) {
+        /* Retention requires a single unambiguous station on this interface. */
+        if (info->seen) {
+            info->valid = FALSE;
+            return NL_SKIP;
+        }
+        info->seen = TRUE;
+    }
+
     if (nla_parse_arr(tb, genlmsg_attrdata(gnlh, 0), genlmsg_attrlen(gnlh, 0), NULL) < 0)
         return NL_SKIP;
 
-    if (tb[NL80211_ATTR_MAC] == NULL)
+    if (!tb[NL80211_ATTR_MAC] || nla_len(tb[NL80211_ATTR_MAC]) != ETH_ALEN)
+        return NL_SKIP;
+
+    if (info->require_authorized_ifindex
+        && (gnlh->cmd != NL80211_CMD_NEW_STATION || !tb[NL80211_ATTR_IFINDEX]
+            || nla_len(tb[NL80211_ATTR_IFINDEX]) != sizeof(guint32)
+            || nla_get_u32(tb[NL80211_ATTR_IFINDEX]) != (guint32) info->require_authorized_ifindex))
         return NL_SKIP;
 
     if (tb[NL80211_ATTR_STA_INFO] == NULL)
@@ -477,7 +531,11 @@ nl80211_station_dump_handler(const struct nl_msg *msg, void *arg)
 
         if (flags->mask & ~flags->set & (1 << NL80211_STA_FLAG_ASSOCIATED))
             return NL_SKIP;
-    }
+        if (info->require_authorized_ifindex
+            && !(flags->mask & flags->set & (1u << NL80211_STA_FLAG_AUTHORIZED)))
+            return NL_SKIP;
+    } else if (info->require_authorized_ifindex)
+        return NL_SKIP;
 
     memcpy(info->bssid, nla_data(tb[NL80211_ATTR_MAC]), ETH_ALEN);
     info->valid = TRUE;
@@ -503,6 +561,27 @@ nl80211_station_dump_handler(const struct nl_msg *msg, void *arg)
     }
 
     return NL_SKIP;
+}
+
+gboolean
+nm_wifi_utils_nl80211_get_authorized_station(NMWifiUtils *data, NMEtherAddr *out_bssid)
+{
+    NMWifiUtilsNl80211          *self     = (NMWifiUtilsNl80211 *) data;
+    nm_auto_nlmsg struct nl_msg *msg      = NULL;
+    struct nl80211_station_info  info     = {};
+    gboolean                     complete = FALSE;
+
+    if (!NM_IS_WIFI_UTILS_NL80211(data) || data->ifindex <= 0)
+        return FALSE;
+
+    info.require_authorized_ifindex = data->ifindex;
+    msg                              = nl80211_alloc_msg(self, NL80211_CMD_GET_STATION, NLM_F_DUMP);
+    if (nl80211_send_and_recv_full(self, msg, nl80211_station_dump_handler, &info, &complete) < 0
+        || !complete || !info.valid)
+        return FALSE;
+
+    memcpy(out_bssid, info.bssid, ETH_ALEN);
+    return TRUE;
 }
 
 static gboolean

@@ -28,6 +28,10 @@ struct _NMDedupMultiIndex;
 NMEtherAddr **
 nm_linux_platform_get_bridge_fdb(NMPlatform *platform, int *ifindexes, guint ifindexes_len);
 
+gboolean nm_linux_platform_wifi_get_authorized_station(NMPlatform  *platform,
+                                                       int          ifindex,
+                                                       NMEtherAddr *out_bssid);
+
 NMPlatform *nm_linux_platform_new(struct _NMDedupMultiIndex *multi_idx,
                                   gboolean                   log_with_ptr,
                                   gboolean                   netns_support,

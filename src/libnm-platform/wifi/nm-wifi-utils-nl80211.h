@@ -26,4 +26,6 @@ GType nm_wifi_utils_nl80211_get_type(void);
 
 NMWifiUtils *nm_wifi_utils_nl80211_new(struct nl_sock *genl, guint16 genl_family_id, int ifindex);
 
+gboolean nm_wifi_utils_nl80211_get_authorized_station(NMWifiUtils *data, NMEtherAddr *out_bssid);
+
 #endif /* __WIFI_UTILS_NL80211_H__ */
